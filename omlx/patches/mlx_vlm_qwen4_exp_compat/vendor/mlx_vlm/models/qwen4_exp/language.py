@@ -2949,9 +2949,51 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 queries, keys, values, gate, mask = self._prepare_projected_qkv(
                     q_p, k_p, v_p, cache, position_ids, position_embeddings, mask
                 )
-                output = q35_language.scaled_dot_product_attention(
-                    queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                left_padded_decode = (
+                    mask == "left_padded_decode" if isinstance(mask, str) else False
                 )
+                if left_padded_decode:
+                    mask = None
+                output = None
+                if length > 1 or left_padded_decode:
+                    output = q35_language._qwen3_5_left_padded_attention(
+                        queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                    )
+                if output is None and length > 1:
+                    kv_len = (
+                        keys[0].shape[2] if isinstance(keys, tuple) else keys.shape[2]
+                    )
+                    prefix_length = kv_len - length
+                    output = mx.concatenate(
+                        [
+                            q35_language.scaled_dot_product_attention(
+                                queries[:, :, idx : idx + 1, :],
+                                tuple(
+                                    t[..., : prefix_length + idx + 1, :] for t in keys
+                                )
+                                if isinstance(keys, tuple)
+                                else keys[..., : prefix_length + idx + 1, :],
+                                tuple(
+                                    t[..., : prefix_length + idx + 1, :] for t in values
+                                )
+                                if isinstance(values, tuple)
+                                else values[..., : prefix_length + idx + 1, :],
+                                cache=cache,
+                                scale=self.scale,
+                                mask=(
+                                    mask[..., idx : idx + 1, : prefix_length + idx + 1]
+                                    if isinstance(mask, mx.array) and mask.ndim >= 4
+                                    else None
+                                ),
+                            )
+                            for idx in range(length)
+                        ],
+                        axis=2,
+                    )
+                elif output is None:
+                    output = q35_language.scaled_dot_product_attention(
+                        queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                    )
                 output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
                 gated = output * mx.sigmoid(gate)
                 return self._add_o_lora(
@@ -2976,9 +3018,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             queries, keys, values, gate, mask = self._prepare_projected_qkv(
                 q_p, k_p, v_p, cache, position_ids, position_embeddings, mask
             )
-            output = q35_language.scaled_dot_product_attention(
-                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            left_padded_decode = (
+                mask == "left_padded_decode" if isinstance(mask, str) else False
             )
+            if left_padded_decode:
+                mask = None
+                output = q35_language._qwen3_5_left_padded_attention(
+                    queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                )
+            else:
+                output = None
+            if output is None:
+                output = q35_language.scaled_dot_product_attention(
+                    queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                )
             output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
             gated = output * mx.sigmoid(gate)
             return self._add_o_lora(self.o_proj(gated), gated, row_exact=False)

@@ -656,3 +656,108 @@ def test_quantized_patched_superkernels_engaged_and_bit_exact(
         assert plan_ref.fold is False
         assert not plan_ref.shared_gate_up_operands
         assert plan_ref.router_logits is None
+
+
+def test_loop_qsa_lora_left_padded_decode_parity(tmp_path):
+    """Unwrapped LoRA QSA attention handles 'left_padded_decode' bit-identically to B=1 decode."""
+    from omlx.patches.qwen35_padded_row_attention import (
+        apply_qwen35_padded_row_attention_patch,
+    )
+
+    apply_qwen35_padded_row_attention_patch()
+    qwen4_language, _, _ = _qwen4_mods()
+    mx.random.seed(23)
+    model = _tiny_loop_model(hidden=128, dtype=mx.bfloat16)
+    _write_sidecar(
+        tmp_path,
+        model,
+        num_passes=2,
+        mixer_layers=[2, 3, 4, 5],
+        s_hat_mode="mul_ref_rms",
+        delta_rms_match=False,
+        with_loras=True,
+        dtype=mx.bfloat16,
+    )
+    model.model.attach_loop(tmp_path)
+    attn = model.model.layers[3].self_attn
+    assert hasattr(attn, "_get_loop_lora")
+
+    # Prefill two rows of different lengths (5 and 3) into single caches and a merged BatchQSAKVCache.
+    x0_pre = mx.random.normal((1, 5, 128)).astype(mx.bfloat16)
+    x1_pre = mx.random.normal((1, 3, 128)).astype(mx.bfloat16)
+    x0_step = mx.random.normal((1, 1, 128)).astype(mx.bfloat16)
+    x1_step = mx.random.normal((1, 1, 128)).astype(mx.bfloat16)
+    mx.eval(x0_pre, x1_pre, x0_step, x1_step)
+
+    c0, c1 = qwen4_language.QSAKVCache(), qwen4_language.QSAKVCache()
+    token = qwen4_language._LOOP_LORA_SCOPE.set(("core", 1))
+    try:
+        mx.eval(attn(x0_pre, mask="causal", cache=c0))
+        mx.eval(attn(x1_pre, mask="causal", cache=c1))
+        batch_cache = qwen4_language.BatchQSAKVCache.merge([c0, c1])
+        c0_ref, c1_ref = qwen4_language.QSAKVCache(), qwen4_language.QSAKVCache()
+        mx.eval(attn(x0_pre, mask="causal", cache=c0_ref))
+        mx.eval(attn(x1_pre, mask="causal", cache=c1_ref))
+
+        y0_ref = attn(x0_step, mask=None, cache=c0_ref)
+        y1_ref = attn(x1_step, mask=None, cache=c1_ref)
+
+        x_batched = mx.concatenate([x0_step, x1_step], axis=0)
+        mask = qwen4_language._create_qwen3_5_attention_mask(x_batched, batch_cache)
+        assert mask == "left_padded_decode"
+        y_batched = attn(x_batched, mask=mask, cache=batch_cache)
+        mx.eval(y0_ref, y1_ref, y_batched)
+    finally:
+        qwen4_language._LOOP_LORA_SCOPE.reset(token)
+
+    assert mx.array_equal(y_batched[0:1], y0_ref).item()
+    assert mx.array_equal(y_batched[1:2], y1_ref).item()
+
+
+def test_loop_qsa_lora_target_verify_row_exact_parity(tmp_path):
+    """Unwrapped LoRA QSA target_verify (length > 1) matches serial S=1 decode bit-for-bit."""
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    qwen4_language, _, _ = _qwen4_mods()
+    mx.random.seed(29)
+    model = _tiny_loop_model(hidden=128, dtype=mx.bfloat16)
+    _write_sidecar(
+        tmp_path,
+        model,
+        num_passes=2,
+        mixer_layers=[2, 3, 4, 5],
+        s_hat_mode="mul_ref_rms",
+        delta_rms_match=False,
+        with_loras=True,
+        dtype=mx.bfloat16,
+    )
+    model.model.attach_loop(tmp_path)
+    attn = model.model.layers[3].self_attn
+
+    x_pre = mx.random.normal((1, 4, 128)).astype(mx.bfloat16)
+    x_win = mx.random.normal((1, 4, 128)).astype(mx.bfloat16)
+    mx.eval(x_pre, x_win)
+
+    c_ser, c_ver = qwen4_language.QSAKVCache(), qwen4_language.QSAKVCache()
+    token = qwen4_language._LOOP_LORA_SCOPE.set(("core", 1))
+    try:
+        mx.eval(attn(x_pre, mask="causal", cache=c_ser))
+        mx.eval(attn(x_pre, mask="causal", cache=c_ver))
+
+        ser_outs = []
+        for idx in range(x_win.shape[1]):
+            o = attn(x_win[:, idx : idx + 1], mask=None, cache=c_ser)
+            mx.eval(o)
+            ser_outs.append(o)
+        y_ser = mx.concatenate(ser_outs, axis=1)
+
+        set_verify_qmm_armed(True, row_exact=True)
+        try:
+            y_ver = attn(x_win, mask="causal", cache=c_ver, target_verify=True)
+            mx.eval(y_ver)
+        finally:
+            set_verify_qmm_armed(False)
+    finally:
+        qwen4_language._LOOP_LORA_SCOPE.reset(token)
+
+    assert mx.array_equal(y_ver, y_ser).item()
