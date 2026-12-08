@@ -998,6 +998,15 @@ def _qwen4_prefill(module, inputs, cache):
     mixed_qkv = module.in_proj_qkv(inputs)
     z = module.in_proj_z(inputs)
     b, a = module._project_gates(inputs)
+    get_lora = getattr(module, "_get_loop_lora", None)
+    lora = get_lora() if get_lora is not None else None
+    if lora is not None:
+        from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+        mixed_qkv = lora_add(mixed_qkv, lora.qkv, inputs, row_exact=False)
+        z = lora_add(z, lora.z, inputs, row_exact=False)
+        b = lora_add(b, lora.b, inputs, row_exact=False)
+        a = lora_add(a, lora.a, inputs, row_exact=False)
     conv_state = cache[0]
     if conv_state is None:
         conv_state = mx.zeros((1, 3, module.conv_dim), dtype=inputs.dtype)
@@ -1058,7 +1067,12 @@ def _qwen4_prefill(module, inputs, cache):
     if not _QWEN4_PREFILL_ENGAGED_LOGGED:
         _QWEN4_PREFILL_ENGAGED_LOGGED = True
         logger.info("Qwen4 fused GDN prefill prework and norm-gate engaged")
-    return module.out_proj(flat)
+    res = module.out_proj(flat)
+    if lora is not None:
+        from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+        res = lora_add(res, lora.out, flat, row_exact=False)
+    return res
 
 
 def _qwen4_norm_gate_kernel():
@@ -1758,7 +1772,7 @@ def _qwen4_verify_state_eligible(module, inputs, cache, dtype) -> bool:
     return _qwen4_states_ok(module, cache, 1, dtype)
 
 
-def _qwen4_verify(plan, inputs, cache):
+def _qwen4_verify(plan, inputs, cache, lora=None):
     """Fused verify rows on a cached plan: bit-identical outputs, next states
     and committed rollback states (the conv window, and the per-step
     recurrent states or their deferred recomputation) to the per-op verify
@@ -1779,6 +1793,13 @@ def _qwen4_verify(plan, inputs, cache):
     ) = plan
     proj = in_rows(inputs)
     steps = proj.shape[1]
+    if lora is not None:
+        from mlx_vlm.models.qwen4_exp.loop_lora_ops import add_gdn_proj_lora
+
+        re = steps > 1 and is_row_exact_armed()
+        proj = add_gdn_proj_lora(
+            proj, lora, inputs, 2 * hk * dk + hv * dv, hv * dv, hv, row_exact=re
+        )
     conv_start, start = cache[0], cache[1]
     deferred = (
         _QWEN4_VERIFY_DEFERRED_STATES
@@ -1802,7 +1823,13 @@ def _qwen4_verify(plan, inputs, cache):
     else:
         cache.record_speculative_states(1, states, state)
     cache[1] = state
-    return out_rows(gated)
+    res = out_rows(gated)
+    if lora is not None:
+        from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+        re = steps > 1 and is_row_exact_armed()
+        res = lora_add(res, lora.out, gated, row_exact=re)
+    return res
 
 
 def _qwen4_state_after(
@@ -1865,6 +1892,15 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     else:
         mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
+    get_lora = getattr(module, "_get_loop_lora", None)
+    lora = get_lora() if get_lora is not None else None
+    if lora is not None:
+        from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+        mixed_qkv = lora_add(mixed_qkv, lora.qkv, inputs, row_exact=False)
+        z = lora_add(z, lora.z, inputs, row_exact=False)
+        b = lora_add(b, lora.b, inputs, row_exact=False)
+        a = lora_add(a, lora.a, inputs, row_exact=False)
     conv_state, state, gated = qwen4_batch_decode_step_fused(
         mixed_qkv, z, b, a, cache[0], conv_w, q_scale, A_log, dt_bias, cache[1], norm_w,
         eps, hk, hv, dk, dv,
@@ -1873,6 +1909,10 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
         result = verify[1](gated.reshape(1, rows, -1)).reshape(rows, 1, -1)
     else:
         result = out_proj(gated)
+    if lora is not None:
+        from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+        result = lora_add(result, lora.out, gated, row_exact=False)
     cache[0], cache[1] = conv_state, state
     if hasattr(cache, "advance"):
         from mlx_vlm.models.qwen3_5 import language as q35
@@ -2033,8 +2073,17 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             in_qmv,
             out_qmv,
         ) = plan
+        get_lora = getattr(self, "_get_loop_lora", None)
+        lora = get_lora() if get_lora is not None else None
         if fused is None:
             mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
+            if lora is not None:
+                from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+                mixed_qkv = lora_add(mixed_qkv, lora.qkv, inputs, row_exact=False)
+                z = lora_add(z, lora.z, inputs, row_exact=False)
+                b = lora_add(b, lora.b, inputs, row_exact=False)
+                a = lora_add(a, lora.a, inputs, row_exact=False)
         else:
             weights, w_scales, w_biases, split_indices, group_size, bits, mode = fused
             if mode == "dense":
@@ -2052,6 +2101,18 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     bits=bits,
                     mode=mode,
                 )
+            if lora is not None:
+                from mlx_vlm.models.qwen4_exp.loop_lora_ops import add_gdn_proj_lora
+
+                projected = add_gdn_proj_lora(
+                    projected,
+                    lora,
+                    inputs,
+                    2 * hk * dk + hv * dv,
+                    hv * dv,
+                    hv,
+                    row_exact=False,
+                )
             mixed_qkv, z, b, a = mx.split(projected, split_indices, axis=-1)
         if _QWEN4_DECODE_STEP_FUSED:
             conv_state, state, gated = qwen4_decode_step_fused(
@@ -2068,6 +2129,10 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             result = out_qmv(gated)
         else:
             result = out_proj(gated)
+        if lora is not None:
+            from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+            result = lora_add(result, lora.out, gated, row_exact=False)
         cache[0], cache[1] = conv_state, state
         if hasattr(cache, "advance"):
             cache.advance(1)
@@ -2077,6 +2142,72 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             _QWEN4_DECODE_ENGAGED_LOGGED = True
             logger.info("Qwen4 fused B1/T1 GDN decode prework and norm-gate engaged")
         return result
+
+    def _gdn_fallback_with_lora(self, inputs, mask, cache, lora):
+        from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+        B, S, _ = inputs.shape
+        re = is_row_exact_armed() and (B > 1 or S > 1)
+        mixed_qkv = lora_add(self.in_proj_qkv(inputs), lora.qkv, inputs, row_exact=re)
+        z = lora_add(self.in_proj_z(inputs), lora.z, inputs, row_exact=re)
+        b, a = self._project_gates(inputs)
+        b = lora_add(b, lora.b, inputs, row_exact=re)
+        a = lora_add(a, lora.a, inputs, row_exact=re)
+        z = z.reshape(B, S, -1, self.head_v_dim)
+        if cache is not None and cache[0] is not None:
+            conv_state = cache[0]
+            if conv_state.shape[0] != B:
+                conv_state = mx.zeros(
+                    (B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype
+                )
+        else:
+            conv_state = mx.zeros(
+                (B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype
+            )
+        if mask is not None:
+            if mask.shape[0] != B:
+                mask = None
+            else:
+                mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+        conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+        if cache is not None:
+            cache.update_window(
+                0, conv_input, self.conv_kernel_size - 1, lengths=cache.lengths
+            )
+        if (
+            S == 1
+            and conv_input.shape[1] == self.conv_kernel_size
+            and self.conv1d.weight.dtype in (mx.bfloat16, mx.float16)
+        ):
+            conv_out = nn.silu(self._causal_conv1d_decode(conv_input))
+        else:
+            conv_out = nn.silu(self.conv1d(conv_input))
+        q, k, v = [
+            t.reshape(B, S, h, d)
+            for t, h, d in zip(
+                mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+            )
+        ]
+        q, k = self._normalize_qk(q, k)
+        out, _ = q35.gated_delta_update(
+            q,
+            k,
+            v,
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            mask=mask,
+            use_kernel=not self.training,
+            cache=cache,
+        )
+        if cache is not None and hasattr(cache, "advance"):
+            cache.advance(S)
+            q35._qwen3_5_advance_lengths_info(cache, S)
+        flat = self.norm(out, z).reshape(B, S, -1)
+        return lora_add(self.out_proj(flat), lora.out, flat, row_exact=re)
 
     def decode(self, inputs, mask=None, cache=None, **kwargs):
         # Runtime extensions (for example capture/verification keywords)
@@ -2096,6 +2227,10 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     return _qwen4_batch_decode(self, plan, inputs, cache)
         if _qwen4_prefill_eligible(self, inputs, mask, cache):
             return _qwen4_prefill(self, inputs, cache)
+        get_lora = getattr(self, "_get_loop_lora", None)
+        lora = get_lora() if get_lora is not None else None
+        if lora is not None:
+            return _gdn_fallback_with_lora(self, inputs, mask, cache, lora)
         if _qwen35_decode_eligible(self, inputs, mask, cache):
             mixed_qkv = self.in_proj_qkv(inputs)
             # The kernel reads projections, convolution weights and state as one dtype.
@@ -2206,6 +2341,8 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # the verifier's do at one row and in the armed row-exact mode. The
         # plan pins the layer geometry and weights, the state gate the inputs
         # and both cache states.
+        get_lora = getattr(layer, "_get_loop_lora", None)
+        lora = get_lora() if get_lora is not None else None
         if (
             l2_norm
             and _QWEN4_VERIFY_FUSED
@@ -2221,7 +2358,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             if plan is not None and _qwen4_verify_state_eligible(
                 layer, inputs, cache, plan[2].dtype
             ):
-                result = _qwen4_verify(plan, inputs, cache)
+                result = _qwen4_verify(plan, inputs, cache, lora=lora)
                 if hasattr(cache, "advance"):
                     cache.advance(length)
                     q35._qwen3_5_advance_lengths_info(cache, length)
@@ -2287,11 +2424,78 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     length,
                     l2_norm,
                 )
+            if lora is not None:
+                from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+                B, S, _ = inputs.shape
+                re = is_row_exact_armed() and (B > 1 or S > 1)
+                mixed_qkv, z, b, a = verifier._linears(
+                    (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
+                    inputs,
+                )
+                mixed_qkv = lora_add(mixed_qkv, lora.qkv, inputs, row_exact=re)
+                z = lora_add(z, lora.z, inputs, row_exact=re).reshape(
+                    B, S, -1, layer.head_v_dim
+                )
+                b = lora_add(b, lora.b, inputs, row_exact=re)
+                a = lora_add(a, lora.a, inputs, row_exact=re)
+                if cache is not None and cache[0] is not None and cache[0].shape[0] == B:
+                    conv_state = cache[0]
+                else:
+                    conv_state = mx.zeros(
+                        (B, layer.conv_kernel_size - 1, layer.conv_dim), dtype=inputs.dtype
+                    )
+                if mask is not None and mask.shape[0] == B:
+                    mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+                else:
+                    mask = None
+                conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+                if cache is not None:
+                    cache.update_window(
+                        0, conv_input, layer.conv_kernel_size - 1, lengths=cache.lengths
+                    )
+                conv_out = nn.silu(layer.conv1d(conv_input))
+                q, k, v = [
+                    val.reshape(B, S, h, d)
+                    for val, h, d in zip(
+                        mx.split(conv_out, [layer.key_dim, 2 * layer.key_dim], -1),
+                        [layer.num_k_heads, layer.num_k_heads, layer.num_v_heads],
+                        [layer.head_k_dim, layer.head_k_dim, layer.head_v_dim],
+                    )
+                ]
+                q, k = verifier._normalize_gated_delta_qk(layer, q, k)
+                out, _ = q35.gated_delta_update(
+                    q,
+                    k,
+                    v,
+                    a,
+                    b,
+                    layer.A_log,
+                    layer.dt_bias,
+                    mask=mask,
+                    use_kernel=not layer.training,
+                    cache=cache,
+                )
+                if cache is not None and hasattr(cache, "advance"):
+                    cache.advance(S)
+                    q35._qwen3_5_advance_lengths_info(cache, S)
+                flat = layer.norm(out, z).reshape(B, S, -1)
+                return lora_add(
+                    verifier._linear(layer.out_proj, flat), lora.out, flat, row_exact=re
+                )
             return original_verify(verifier, layer, inputs, mask, cache)
         mixed_qkv, z, b, a = verifier._linears(
             (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
             inputs,
         )
+        if lora is not None:
+            from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+            re = is_row_exact_armed() and (inputs.shape[0] > 1 or length > 1)
+            mixed_qkv = lora_add(mixed_qkv, lora.qkv, inputs, row_exact=re)
+            z = lora_add(z, lora.z, inputs, row_exact=re)
+            b = lora_add(b, lora.b, inputs, row_exact=re)
+            a = lora_add(a, lora.a, inputs, row_exact=re)
         inv = layer.head_k_dim**-0.5
         if l2_norm:
             q_scale = mx.array(inv, dtype=inputs.dtype)
@@ -2376,6 +2580,11 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                 out, z.reshape(inputs.shape[0], length, -1, layer.head_v_dim)
             ).reshape(inputs.shape[0], length, -1)
         result = verifier._linear(layer.out_proj, out)
+        if lora is not None:
+            from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+
+            re = is_row_exact_armed() and (inputs.shape[0] > 1 or length > 1)
+            result = lora_add(result, lora.out, out, row_exact=re)
         global _ENGAGED_LOGGED
         if not _ENGAGED_LOGGED:
             _ENGAGED_LOGGED = True
@@ -2386,8 +2595,8 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             )
         return result
 
+    decode._omlx_gdn_prework_patched = True
     cls.__call__ = decode
-    cls._omlx_gdn_prework_patched = True
     Qwen3_5BatchInvariantForward._gated_delta = verify
     qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
     _PATCHED = True

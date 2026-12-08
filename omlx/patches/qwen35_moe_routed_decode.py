@@ -450,6 +450,25 @@ METAL_FUNC void swiglu_store(thread const float* result, device T* yp, uint simd
     }
   }
 }
+
+// Same swiglu epilogue with pre-computed shared-expert LoRA deltas added in T
+// before the activation (bit-identical to (base(x) + lora(x)) -> swiglu).
+template <typename T, int RPS>
+METAL_FUNC void swiglu_store_lora(
+    thread const float* result,
+    const device T* sg_d,
+    const device T* su_d,
+    device T* yp,
+    uint simd_lid) {
+  if (simd_lid == 0) {
+    for (int row = 0; row < RPS; row++) {
+      T g = static_cast<T>(float(static_cast<T>(result[row])) + float(sg_d[row]));
+      T u = static_cast<T>(float(static_cast<T>(result[row + RPS])) + float(su_d[row]));
+      T t = g * omlx_mlx_sigmoid<T>(g);
+      yp[row] = t * u;
+    }
+  }
+}
 """
 
 # One threadgroup of NSG simdgroups (each RPS gate + RPS up rows) per row
@@ -491,6 +510,11 @@ _GATE_UP_SHARED = r"""
     }
     b -= 1 + NS / ROWS;
 """
+
+_GATE_UP_SHARED_LORA = _GATE_UP_SHARED.replace(
+    "swiglu_store<T, RPS>(result, y + TOPK * NI + out_row, simd_lid);",
+    "swiglu_store_lora<T, RPS>(result, sg_d + out_row, su_d + out_row, y + TOPK * NI + out_row, simd_lid);",
+)
 
 _GATE_UP_ROUTED = r"""
     const int slot = b / (NI / ROWS);
@@ -591,6 +615,16 @@ _GATE_UP_WINDOW_HEAD = r"""
     const auto y = y_row;
 """
 
+_GATE_UP_WINDOW_LORA_HEAD = _GATE_UP_WINDOW_HEAD.replace(
+    "    const auto y_row = y + window_row * (TOPK * NI + NS + 1);\n    {\n",
+    "    const auto y_row = y + window_row * (TOPK * NI + NS + 1);\n"
+    "    const auto sg_d_row = sg_d + window_row * NS;\n"
+    "    const auto su_d_row = su_d + window_row * NS;\n"
+    "    {\n"
+    "    const auto sg_d = sg_d_row;\n"
+    "    const auto su_d = su_d_row;\n",
+)
+
 _DOWN_WINDOW_HEAD = r"""
     const uint3 tid = threadgroup_position_in_grid;
     const uint simd_gid = simdgroup_index_in_threadgroup;
@@ -610,6 +644,14 @@ _DOWN_WINDOW_HEAD = r"""
     const auto scores = scores_row;
     const auto y = y_row;
 """
+
+_DOWN_WINDOW_LORA_HEAD = _DOWN_WINDOW_HEAD.replace(
+    "    const auto y_row = y + window_row * N;\n    {\n",
+    "    const auto y_row = y + window_row * N;\n"
+    "    const auto sd_d_row = sd_d + window_row * N;\n"
+    "    {\n"
+    "    const auto sd_d = sd_d_row;\n",
+)
 
 # Gate+up with the softmax + top-k folded in, for one-token decode (M = 1)
 # and verify windows alike: threadgroup y = block * M + window_row serves row
@@ -642,6 +684,16 @@ _GATE_UP_TOPK_HEAD = r"""
       return;
     }
 """
+
+_GATE_UP_TOPK_LORA_HEAD = _GATE_UP_TOPK_HEAD.replace(
+    "    const auto y_row = y + window_row * YW;\n    {\n",
+    "    const auto y_row = y + window_row * YW;\n"
+    "    const auto sg_d_row = sg_d + window_row * NS;\n"
+    "    const auto su_d_row = su_d + window_row * NS;\n"
+    "    {\n"
+    "    const auto sg_d = sg_d_row;\n"
+    "    const auto su_d = su_d_row;\n",
+)
 
 # Without a folded shared expert the first block only selects.
 _GATE_UP_TOPK_UNSHARED = r"""
@@ -799,6 +851,113 @@ def _gate_up_topk_kernel(routed: _Format, shared: _Format | None, gate: _Format 
     )
 
 
+@cache
+def _gate_up_lora_kernel(routed: _Format, shared: _Format, gate: _Format):
+    header = (
+        _COMMON
+        + _format_header("rt", routed)
+        + _format_header("st", shared)
+        + _format_header("gt", gate)
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"omlx_qwen35_moe_gate_up_lora_{_name(routed)}"
+            f"_shared_{_name(shared)}_gate_{_name(gate)}"
+        ),
+        input_names=[
+            "x", "w", "scales", "biases", "rhs",
+            "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
+            "sg_d", "su_d",
+        ],
+        output_names=["y"],
+        header=header,
+        source=_GATE_UP_HEAD + _GATE_UP_SHARED_LORA + _GATE_UP_ROUTED,
+    )
+
+
+@cache
+def _gate_up_window_lora_kernel(routed: _Format, shared: _Format, gate: _Format):
+    header = (
+        _COMMON
+        + _format_header("rt", routed)
+        + _format_header("st", shared)
+        + _format_header("gt", gate)
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"omlx_qwen35_moe_gate_up_window_lora_{_name(routed)}"
+            f"_shared_{_name(shared)}_gate_{_name(gate)}"
+        ),
+        input_names=[
+            "x", "w", "scales", "biases", "rhs",
+            "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
+            "sg_d", "su_d",
+        ],
+        output_names=["y"],
+        header=header,
+        source=_GATE_UP_WINDOW_LORA_HEAD + _GATE_UP_SHARED_LORA + _GATE_UP_ROUTED + "    }\n",
+    )
+
+
+@cache
+def _gate_up_topk_lora_kernel(routed: _Format, shared: _Format, gate: _Format):
+    header = (
+        _COMMON
+        + TOPK_HEADER
+        + _format_header("rt", routed)
+        + _format_header("st", shared)
+        + _format_header("gt", gate)
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"omlx_qwen35_moe_gate_up_topk_lora_{_name(routed)}"
+            f"_shared_{_name(shared)}_gate_{_name(gate)}"
+        ),
+        input_names=[
+            "x", "w", "scales", "biases", "logits",
+            "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
+            "sg_d", "su_d",
+        ],
+        output_names=["y", "indices", "scores"],
+        header=header,
+        source=_GATE_UP_TOPK_LORA_HEAD + _GATE_UP_SHARED_LORA + _GATE_UP_TOPK_ROUTED + "    }\n",
+    )
+
+
+@cache
+def _down_lora_kernel(routed: _Format, shared: _Format):
+    header = _COMMON + _format_header("rd", routed) + _format_header("sd", shared)
+    tail = _DOWN_TAIL.replace(
+        "SHARED_VALUE", "T(float(part[TOPK * RPS + int(simd_lid)]) + float(sd_d[h]))"
+    ).replace("GATE_VALUE", "x[TOPK * K + KS]")
+    return mx.fast.metal_kernel(
+        name=f"omlx_qwen35_moe_down_combine_lora_{_name(routed)}_shared_{_name(shared)}",
+        input_names=[
+            "x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores", "sd_d",
+        ],
+        output_names=["y"],
+        header=header,
+        source=_DOWN_HEAD + _DOWN_SHARED_ROWS + tail,
+    )
+
+
+@cache
+def _down_window_lora_kernel(routed: _Format, shared: _Format):
+    header = _COMMON + _format_header("rd", routed) + _format_header("sd", shared)
+    tail = _DOWN_TAIL.replace(
+        "SHARED_VALUE", "T(float(part[TOPK * RPS + int(simd_lid)]) + float(sd_d[h]))"
+    ).replace("GATE_VALUE", "x[TOPK * K + KS]")
+    return mx.fast.metal_kernel(
+        name=f"omlx_qwen35_moe_down_combine_window_lora_{_name(routed)}_shared_{_name(shared)}",
+        input_names=[
+            "x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores", "sd_d",
+        ],
+        output_names=["y"],
+        header=header,
+        source=_DOWN_WINDOW_LORA_HEAD + _DOWN_SHARED_ROWS + tail + "    }\n",
+    )
+
+
 def _quantized_ok(layer, cls) -> bool:
     # Exactly the class whose call is a bare quantized_matmul / gather_qmm;
     # subclasses and repacked layers may compute differently.
@@ -898,6 +1057,13 @@ class _Plan(NamedTuple):
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
+    inter: int = 0
+    shared_width: int = 0
+    gu_fmt: object = None
+    sgu_fmt: object = None
+    g_fmt: object = None
+    d_fmt: object = None
+    sd_fmt: object = None
 
 
 def _mxfp8_activation_dtype(block) -> mx.Dtype | None:
@@ -1099,6 +1265,13 @@ def _build_plan(block) -> _Plan | None:
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
+        inter=inter,
+        shared_width=width,
+        gu_fmt=gu_fmt,
+        sgu_fmt=sgu_fmt,
+        g_fmt=g_fmt,
+        d_fmt=d_fmt,
+        sd_fmt=sd_fmt,
     )
 
 
@@ -1221,6 +1394,119 @@ def routed_window_logits(plan: _Plan, x, logits):
     return _window_down(plan, h, indices, scores)
 
 
+def _routed_lora_run(plan: _Plan, x2d, logits, lora, *, rows: int, row_exact: bool):
+    """Folded routed + shared expert execution with LoRA deltas injected in T."""
+    from mlx_vlm.models.qwen4_exp.loop_lora_ops import moe_in_deltas, moe_sd_delta
+
+    gate_d, sg_d, su_d = moe_in_deltas(lora, x2d, plan.shared_width, row_exact=row_exact)
+    if gate_d is not None:
+        logits = logits + gate_d.reshape(logits.shape)
+    folded = _topk_folds(plan, logits)
+    if folded:
+        topk_k = _gate_up_topk_lora_kernel(plan.gu_fmt, plan.sgu_fmt, plan.g_fmt)
+        h, indices, scores = topk_k(
+            inputs=[
+                x2d,
+                *plan.gate_up_operands,
+                logits,
+                *plan.shared_gate_up_operands,
+                sg_d,
+                su_d,
+            ],
+            template=plan.gate_up_template
+            + [("NE", logits.shape[-1]), ("M", rows), ("YW", plan.topk_width)],
+            grid=(32, _GATE_UP_SIMDGROUPS * plan.topk_blocks * rows, 1),
+            threadgroup=(32, _GATE_UP_SIMDGROUPS, 1),
+            output_shapes=[
+                (rows, plan.topk_width),
+                (rows, plan.top_k),
+                (rows, plan.top_k),
+            ],
+            output_dtypes=[plan.dtype, mx.uint32, plan.dtype],
+        )
+    else:
+        if rows == 1:
+            routing = softmax_topk_row(logits, plan.top_k)
+        else:
+            routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
+        if routing is None:
+            routing = fused_router_topk(
+                mx.softmax(logits, axis=-1, precise=True), plan.top_k
+            )
+        indices, scores = routing
+        if rows == 1:
+            gu_k = _gate_up_lora_kernel(plan.gu_fmt, plan.sgu_fmt, plan.g_fmt)
+            h = gu_k(
+                inputs=[
+                    x2d,
+                    *plan.gate_up_operands,
+                    indices,
+                    *plan.shared_gate_up_operands,
+                    sg_d,
+                    su_d,
+                ],
+                template=plan.gate_up_template,
+                grid=plan.gate_up_grid,
+                threadgroup=(32, _GATE_UP_SIMDGROUPS, 1),
+                output_shapes=[plan.gate_up_output],
+                output_dtypes=[plan.dtype],
+            )[0]
+        else:
+            gu_k = _gate_up_window_lora_kernel(plan.gu_fmt, plan.sgu_fmt, plan.g_fmt)
+            h = gu_k(
+                inputs=[
+                    x2d,
+                    *plan.gate_up_operands,
+                    indices,
+                    *plan.shared_gate_up_operands,
+                    sg_d,
+                    su_d,
+                ],
+                template=plan.gate_up_template + [("M", rows)],
+                grid=(32, plan.gate_up_grid[1] * rows, 1),
+                threadgroup=(32, _GATE_UP_SIMDGROUPS, 1),
+                output_shapes=[(rows, *plan.gate_up_output)],
+                output_dtypes=[plan.dtype],
+            )[0]
+    sh_off = plan.top_k * plan.inter
+    sh_act = h.reshape(rows, -1)[:, sh_off : sh_off + plan.shared_width]
+    sd_d = moe_sd_delta(lora, sh_act, plan.hidden, row_exact=row_exact)
+    rps = _down_rows(rows)
+    if rows == 1:
+        dn_k = _down_lora_kernel(plan.d_fmt, plan.sd_fmt)
+        return dn_k(
+            inputs=[
+                h,
+                *plan.down_operands,
+                *plan.shared_down_operands,
+                indices,
+                scores,
+                sd_d,
+            ],
+            template=plan.down_template + [("RPS", rps)],
+            grid=(32, plan.down_threadgroup[1] * plan.hidden // rps, 1),
+            threadgroup=plan.down_threadgroup,
+            output_shapes=[(1, plan.hidden)],
+            output_dtypes=[plan.dtype],
+        )[0]
+    dn_k = _down_window_lora_kernel(plan.d_fmt, plan.sd_fmt)
+    return dn_k(
+        inputs=[
+            h,
+            *plan.down_operands,
+            *plan.shared_down_operands,
+            indices,
+            scores,
+            sd_d,
+        ],
+        template=plan.down_template + [("RPS", rps), ("M", rows)],
+        grid=(32, plan.down_threadgroup[1] * plan.hidden // rps * rows, 1),
+        threadgroup=plan.down_threadgroup,
+        output_shapes=[(rows, plan.hidden)],
+        output_dtypes=[plan.dtype],
+    )[0]
+
+
 def routed_verify_window(block, x):
     """The block's output for a verify window ``x`` ([B, L, hidden],
     1..``WINDOW_MAX_ROWS`` rows), each row bit-identical to the fused
@@ -1257,6 +1543,30 @@ def routed_verify_window(block, x):
     else:
         # Stock quantized_matmul changes kernels with the row count.
         logits = row_exact_linear(gate, x)
+    get_lora = getattr(block, "_get_loop_lora", None)
+    lora = get_lora() if get_lora is not None else None
+    if lora is not None:
+        try:
+            y = _routed_lora_run(
+                plan,
+                x,
+                logits,
+                lora,
+                rows=rows,
+                row_exact=(rows > 1 and is_row_exact_armed()),
+            )
+            if not _WINDOW_PROVEN:
+                mx.eval(y)
+                _WINDOW_PROVEN = True
+                logger.info("Qwen MoE fused verify-window experts engaged")
+            return y
+        except Exception:
+            _WINDOW_DISABLED = True
+            logger.warning(
+                "fused verify-window LoRA experts failed; verifier fallback",
+                exc_info=True,
+            )
+            return None
     folded = _topk_folds(plan, logits)
     if not folded:
         routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
@@ -1347,6 +1657,32 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
             logits = plan.router_logits(x)
         else:
             logits = self["gate"](x)
+        get_lora = getattr(self, "_get_loop_lora", None)
+        lora = get_lora() if get_lora is not None else None
+        if lora is not None:
+            if not plan.fold:
+                return orig_call(self, x)
+            try:
+                y = _routed_lora_run(
+                    plan,
+                    x.reshape(1, plan.hidden),
+                    logits,
+                    lora,
+                    rows=1,
+                    row_exact=False,
+                ).reshape(x.shape)
+                if not _PROVEN:
+                    mx.eval(y)
+                    _PROVEN = True
+                    logger.info("Qwen MoE fused routed-expert decode engaged")
+                return y
+            except Exception:
+                _DISABLED = True
+                logger.warning(
+                    "fused routed-expert LoRA decode failed; composed fallback",
+                    exc_info=True,
+                )
+                return orig_call(self, x)
         folded = _topk_folds(plan, logits)
         if not folded:
             routing = softmax_topk_row(logits, self.top_k)
@@ -1376,6 +1712,7 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
         return y
 
     patched_call._omlx_routed_decode_original = orig_call
+    patched_call._omlx_loop_lora_aware = True
     cls.__call__ = patched_call
     cls._omlx_routed_decode = True
     _ensure_verify_window_patch(cls)

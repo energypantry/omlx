@@ -70,6 +70,17 @@ from .qsa_fast import (
 )
 from . import attn_fused, hc_fused
 from .loop import LoopAdapter
+from .loop_lora_ops import (
+    GdnLoraPack,
+    MoeLoraPack,
+    QsaLoraPack,
+    build_gdn_pack,
+    build_moe_pack,
+    build_qsa_pack,
+    lora_add,
+    lora_add_qkv,
+    make_fast_pair,
+)
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
@@ -2079,6 +2090,22 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 return False
         return cache.offset + x.shape[1] > self.indexer.token_budget
 
+    def _active_lora(self):
+        get_lora = getattr(self, "_get_loop_lora", None)
+        return get_lora() if get_lora is not None else None
+
+    def _add_qkv_lora(self, q, k, v, x, *, row_exact: bool):
+        lora = self._active_lora()
+        if lora is None:
+            return q, k, v
+        return lora_add_qkv(q, k, v, lora, x, row_exact=row_exact)
+
+    def _add_o_lora(self, out, inp, *, row_exact: bool):
+        lora = self._active_lora()
+        if lora is None:
+            return out
+        return lora_add(out, lora.o, inp, row_exact=row_exact)
+
     def _gathered_text_prefill(
         self,
         x: mx.array,
@@ -2089,12 +2116,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Project once, append both caches, and attend only to selected K/V."""
 
         batch, length, _ = x.shape
+        re = target_verify and _row_exact_verify_armed() and (batch > 1 or length > 1)
         q_proj_output, keys, values = (
             _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
             if target_verify
             else tuple(
                 projection(x) for projection in (self.q_proj, self.k_proj, self.v_proj)
             )
+        )
+        q_proj_output, keys, values = self._add_qkv_lora(
+            q_proj_output, keys, values, x, row_exact=re
         )
         past_len = cache.offset
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
@@ -2172,11 +2203,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
         output = output.reshape(batch, length, -1)
-        return (
-            _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
+        gated = output * mx.sigmoid(gate)
+        res = (
+            _target_verify_linear(self.o_proj, gated)
             if target_verify
-            else self.o_proj(output * mx.sigmoid(gate))
+            else self.o_proj(gated)
         )
+        return self._add_o_lora(res, gated, row_exact=re)
 
     def _gathered_text_decode(
         self,
@@ -2191,6 +2224,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             self.q_proj(x),
             self.k_proj(x),
             self.v_proj(x),
+        )
+        q_proj_output, new_keys, new_values = self._add_qkv_lora(
+            q_proj_output, new_keys, new_values, x, row_exact=False
         )
         past_len = cache.offset
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
@@ -2236,7 +2272,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             token_budget=self.indexer.token_budget,
         )
         output = output.reshape(batch, length, -1)
-        return self.o_proj(output * mx.sigmoid(gate))
+        gated = output * mx.sigmoid(gate)
+        return self._add_o_lora(self.o_proj(gated), gated, row_exact=False)
 
     def _row_exact_gathered_verify_eligible(
         self,
@@ -2287,8 +2324,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """
 
         batch, length, _ = x.shape
+        re = _row_exact_verify_armed() and (batch > 1 or length > 1)
         q_proj_output, new_keys, new_values = _target_verify_linears(
             (self.q_proj, self.k_proj, self.v_proj), x
+        )
+        q_proj_output, new_keys, new_values = self._add_qkv_lora(
+            q_proj_output, new_keys, new_values, x, row_exact=re
         )
         past_len = cache.offset
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
@@ -2379,7 +2420,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             outputs.append(output)
         output = outputs[0] if length == 1 else mx.concatenate(outputs, axis=1)
         output = output.reshape(batch, length, -1)
-        return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
+        gated = output * mx.sigmoid(gate)
+        return self._add_o_lora(
+            _target_verify_linear(self.o_proj, gated), gated, row_exact=re
+        )
 
     def _row_exact_masked_verify_eligible(
         self,
@@ -2479,8 +2523,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 q_out.reshape(length, self.num_attention_heads, 2, -1)[:, :, 1]
             ).reshape(batch, length, -1)
         else:
+            re = _row_exact_verify_armed() and (batch > 1 or length > 1)
             q_proj_output, keys, values = _VERIFIER._linears(
                 (self.q_proj, self.k_proj, self.v_proj), x
+            )
+            q_proj_output, keys, values = self._add_qkv_lora(
+                q_proj_output, keys, values, x, row_exact=re
             )
             queries, keys, values, gate, _ = self._prepare_projected_qkv(
                 q_proj_output, keys, values, cache, position_ids, None, None
@@ -2582,7 +2630,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             output = output.reshape(batch, length, -1) * gate
         if fused:
             return self._fused_output(output, length)
-        return _VERIFIER._linear(self.o_proj, output)
+        re = _row_exact_verify_armed() and (batch > 1 or length > 1)
+        return self._add_o_lora(
+            _VERIFIER._linear(self.o_proj, output), output, row_exact=re
+        )
 
     def _gathered_batch_paddings(
         self,
@@ -2704,10 +2755,14 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             cache_tag=indexer,
         )
 
+        re = target_verify and _row_exact_verify_armed() and (batch > 1 or length > 1)
         q_proj_output, keys, values = (
             _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
             if target_verify
             else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+        )
+        q_proj_output, keys, values = self._add_qkv_lora(
+            q_proj_output, keys, values, x, row_exact=re
         )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output, keys, values, cache, position_ids, None, None
@@ -2726,12 +2781,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             scale=self.scale,
         )
         if output is not None:
-            output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
-            return (
-                _target_verify_linear(self.o_proj, output)
+            gated = output.reshape(batch, length, -1) * mx.sigmoid(gate)
+            res = (
+                _target_verify_linear(self.o_proj, gated)
                 if target_verify
-                else self.o_proj(output)
+                else self.o_proj(gated)
             )
+            return self._add_o_lora(res, gated, row_exact=re)
 
         # Each query sees its row's tokens up to itself.
         width = cache.index_offset
@@ -2778,11 +2834,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 mask=valid.reshape(batch * length, 1, 1, selected),
             ).reshape(batch, length, -1, head_dim)
         output = output.reshape(batch, length, -1)
-        return (
-            _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
+        gated = output * mx.sigmoid(gate)
+        res = (
+            _target_verify_linear(self.o_proj, gated)
             if target_verify
-            else self.o_proj(output * mx.sigmoid(gate))
+            else self.o_proj(gated)
         )
+        return self._add_o_lora(res, gated, row_exact=re)
 
     def __call__(
         self,
@@ -2881,6 +2939,24 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 # The indexer mask already includes each row's left padding.
                 mask = qsa_mask
         if target_verify:
+            if self._active_lora() is not None:
+                batch, length, _ = x.shape
+                re = _row_exact_verify_armed() and (batch > 1 or length > 1)
+                q_p, k_p, v_p = _VERIFIER._linears(
+                    (self.q_proj, self.k_proj, self.v_proj), x
+                )
+                q_p, k_p, v_p = self._add_qkv_lora(q_p, k_p, v_p, x, row_exact=re)
+                queries, keys, values, gate, mask = self._prepare_projected_qkv(
+                    q_p, k_p, v_p, cache, position_ids, position_embeddings, mask
+                )
+                output = q35_language.scaled_dot_product_attention(
+                    queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                )
+                output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+                gated = output * mx.sigmoid(gate)
+                return self._add_o_lora(
+                    _VERIFIER._linear(self.o_proj, gated), gated, row_exact=re
+                )
             return _VERIFIER._attention(
                 self, x, mask, cache, position_ids, position_embeddings
             )
@@ -2892,6 +2968,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and position_embeddings is None
         ):
             return self._masked_decode(x, mask, cache, position_ids)
+        if self._active_lora() is not None:
+            batch, length, _ = x.shape
+            q_p, k_p, v_p = self._add_qkv_lora(
+                self.q_proj(x), self.k_proj(x), self.v_proj(x), x, row_exact=False
+            )
+            queries, keys, values, gate, mask = self._prepare_projected_qkv(
+                q_p, k_p, v_p, cache, position_ids, position_embeddings, mask
+            )
+            output = q35_language.scaled_dot_product_attention(
+                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            )
+            output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+            gated = output * mx.sigmoid(gate)
+            return self._add_o_lora(self.o_proj(gated), gated, row_exact=False)
         return super().__call__(
             x,
             mask=mask,
@@ -3114,6 +3204,14 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             if projected is None:
                 projected = mx.matmul(x, weights.swapaxes(-1, -2))
             q_out, k_out, v_out, index_out = mx.split(projected, splits, axis=-1)
+        if self._active_lora() is not None:
+            q_out, k_out, v_out = self._add_qkv_lora(
+                q_out,
+                k_out,
+                v_out,
+                x,
+                row_exact=(rows > 1 and _row_exact_verify_armed()),
+            )
         if position_ids is None:
             # What the indexer and _prepare_projected_qkv build.
             index_positions = indexer._default_position_ids(1, past, rows)
@@ -3128,13 +3226,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
     def _fused_output(self, output: mx.array, rows: int) -> mx.array:
         """``o_proj`` of the gated rows in one launch (each row's one-row bits)."""
+        re = rows > 1 and _row_exact_verify_armed()
         if isinstance(self.o_proj, nn.QuantizedLinear):
             projected = row_exact_qmv.quantized_linears_tiled(
                 (self.o_proj,), output, *_fused_tile(rows)
             )
             if projected is not None:
-                return projected[0]
-        return self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
+                return self._add_o_lora(projected[0], output, row_exact=re)
+        res = (
+            self.o_proj(output)
+            if rows == 1
+            else _VERIFIER._linear(self.o_proj, output)
+        )
+        return self._add_o_lora(res, output, row_exact=re)
 
     def _fused_forward(
         self,
@@ -3200,10 +3304,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         SDPA that visits only the selected keys (same bits as MLX's)."""
 
         batch, length, _ = x.shape
+        q_p, k_p, v_p = self._add_qkv_lora(
+            self.q_proj(x), self.k_proj(x), self.v_proj(x), x, row_exact=False
+        )
         queries, keys, values, gate, mask = self._prepare_projected_qkv(
-            self.q_proj(x),
-            self.k_proj(x),
-            self.v_proj(x),
+            q_p,
+            k_p,
+            v_p,
             cache,
             position_ids,
             None,
@@ -3215,7 +3322,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 queries, keys, values, cache=cache, scale=self.scale, mask=mask
             )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        return self.o_proj(output * mx.sigmoid(gate))
+        gated = output * mx.sigmoid(gate)
+        return self._add_o_lora(self.o_proj(gated), gated, row_exact=False)
 
 
 class Qwen4ExpGatedResidual(nn.Module):
@@ -5444,11 +5552,20 @@ class Qwen4ExpDecoderLayer(nn.Module):
             attention_sink.append(mixed)
         if self.is_linear:
             linear_attn = self["linear_attn"]
-            branch = (
-                _VERIFIER._gated_delta(linear_attn, mixed, mask, cache)
-                if target_verify
-                else linear_attn(mixed, mask=mask, cache=cache)
-            )
+            if target_verify:
+                branch = _VERIFIER._gated_delta(linear_attn, mixed, mask, cache)
+            elif (
+                not getattr(
+                    type(linear_attn).__call__,
+                    "_omlx_gdn_prework_patched",
+                    False,
+                )
+                and (get_lora := getattr(linear_attn, "_get_loop_lora", None)) is not None
+                and (lora := get_lora()) is not None
+            ):
+                branch = _unpatched_gdn_lora_call(linear_attn, mixed, mask, cache, lora)
+            else:
+                branch = linear_attn(mixed, mask=mask, cache=cache)
         else:
             branch = self["self_attn"](
                 mixed,
@@ -5463,10 +5580,105 @@ class Qwen4ExpDecoderLayer(nn.Module):
             write=(branch, injection_weights),
         )
         mlp = self["mlp"]
-        branch = _VERIFIER._feed_forward(mlp, mixed) if target_verify else mlp(mixed)
+        if target_verify:
+            branch = _VERIFIER._feed_forward(mlp, mixed)
+        elif (
+            not getattr(type(mlp).__call__, "_omlx_loop_lora_aware", False)
+            and (get_lora := getattr(mlp, "_get_loop_lora", None)) is not None
+            and (lora := get_lora()) is not None
+        ):
+            branch = _unpatched_moe_lora_call(mlp, mixed, lora)
+        else:
+            branch = mlp(mixed)
         if defer_write:
             return hyper_input, branch, injection_weights
         return _hc_write(hyper_input, branch, injection_weights)
+
+
+def _unpatched_gdn_lora_call(linear_attn, inputs, mask, cache, lora):
+    """Exact GDN forward with LoRA deltas when ``qwen35_gdn_prework`` is not patched."""
+    B, S, _ = inputs.shape
+    mixed_qkv = lora_add(linear_attn.in_proj_qkv(inputs), lora.qkv, inputs, row_exact=False)
+    z = lora_add(linear_attn.in_proj_z(inputs), lora.z, inputs, row_exact=False)
+    b, a = linear_attn._project_gates(inputs)
+    b = lora_add(b, lora.b, inputs, row_exact=False)
+    a = lora_add(a, lora.a, inputs, row_exact=False)
+    z = z.reshape(B, S, -1, linear_attn.head_v_dim)
+    if cache is not None and cache[0] is not None and cache[0].shape[0] == B:
+        conv_state = cache[0]
+    else:
+        conv_state = mx.zeros(
+            (B, linear_attn.conv_kernel_size - 1, linear_attn.conv_dim),
+            dtype=inputs.dtype,
+        )
+    if mask is not None:
+        if mask.shape[0] != B:
+            mask = None
+        else:
+            mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+    conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+    if cache is not None:
+        cache.update_window(
+            0, conv_input, linear_attn.conv_kernel_size - 1, lengths=cache.lengths
+        )
+    conv_out = nn.silu(linear_attn.conv1d(conv_input))
+    q, k, v = [
+        t.reshape(B, S, h, d)
+        for t, h, d in zip(
+            mx.split(
+                conv_out,
+                [linear_attn.key_dim, 2 * linear_attn.key_dim],
+                -1,
+            ),
+            [
+                linear_attn.num_k_heads,
+                linear_attn.num_k_heads,
+                linear_attn.num_v_heads,
+            ],
+            [
+                linear_attn.head_k_dim,
+                linear_attn.head_k_dim,
+                linear_attn.head_v_dim,
+            ],
+        )
+    ]
+    q, k = linear_attn._normalize_qk(q, k)
+    out, _ = q35_language.gated_delta_update(
+        q,
+        k,
+        v,
+        a,
+        b,
+        linear_attn.A_log,
+        linear_attn.dt_bias,
+        mask=mask,
+        use_kernel=not linear_attn.training,
+        cache=cache,
+    )
+    if cache is not None and hasattr(cache, "advance"):
+        cache.advance(S)
+        q35_language._qwen3_5_advance_lengths_info(cache, S)
+    flat = linear_attn.norm(out, z).reshape(B, S, -1)
+    return lora_add(linear_attn.out_proj(flat), lora.out, flat, row_exact=False)
+
+
+def _unpatched_moe_lora_call(mlp, x, lora):
+    """Exact MoE forward with LoRA deltas when ``qwen35_moe_router`` is not patched."""
+    raw_gates = lora_add(mlp.gate(x), lora.gate, x, row_exact=False)
+    gates = mx.softmax(raw_gates, axis=-1, precise=True)
+    k = mlp.top_k
+    inds = mx.stop_gradient(mx.argpartition(gates, kth=-k, axis=-1)[..., -k:])
+    scores = mx.take_along_axis(gates, inds, axis=-1)
+    if mlp.norm_topk_prob:
+        scores = scores / scores.sum(axis=-1, keepdims=True)
+    y = mlp.switch_mlp(x, inds)
+    y = (y * scores[..., None]).sum(axis=-2)
+    se = mlp.shared_expert
+    sg = lora_add(se.gate_proj(x), lora.sh_gate, x, row_exact=False)
+    su = lora_add(se.up_proj(x), lora.sh_up, x, row_exact=False)
+    sh_act = q35_language.swiglu(sg, su)
+    shared_y = lora_add(se.down_proj(sh_act), lora.sh_down, sh_act, row_exact=False)
+    return y + mx.sigmoid(mlp.shared_expert_gate(x)) * shared_y
 
 
 _LOOP_LORA_SCOPE: ContextVar[Optional[tuple[str, int]]] = ContextVar(
@@ -5550,21 +5762,108 @@ class Qwen4ExpModel(nn.Module):
                 f"{n} layers"
             )
         installed = 0
+        gdn_known = {
+            "linear_attn.in_proj_qkv",
+            "linear_attn.in_proj_z",
+            "linear_attn.in_proj_b",
+            "linear_attn.in_proj_a",
+            "linear_attn.out_proj",
+        }
+        qsa_known = {
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+        }
+        moe_known = {
+            "mlp.gate.lora_proj",
+            "mlp.shared_expert.gate_proj",
+            "mlp.shared_expert.up_proj",
+            "mlp.shared_expert.down_proj",
+        }
+
+        def _pair(prefix: str):
+            a = loop.weights.get(f"{prefix}.a_t")
+            b = loop.weights.get(f"{prefix}.b_eff_t")
+            return make_fast_pair(a, b, 1.0) if (a is not None and b is not None) else None
+
+        gdn_maps: dict[int, dict[tuple[str, int], GdnLoraPack]] = {}
+        qsa_maps: dict[int, dict[tuple[str, int], QsaLoraPack]] = {}
+        moe_maps: dict[int, dict[tuple[str, int], MoeLoraPack]] = {}
+
         for kind in ("core", "coda"):
+            scopes = (
+                [("core", p, f"pass.{p}.layers") for p in range(1, loop.num_passes)]
+                if kind == "core"
+                else [("coda", 0, "coda.layers")]
+            )
             for layer_idx, subs in loop.lora_sites(kind).items():
                 layer = self.layers[layer_idx]
                 for sub in sorted(subs):
-                    parent, leaf = _loop_lora_target(layer, sub)
-                    base = getattr(parent, leaf)
-                    setattr(
-                        parent,
-                        leaf,
-                        _LoopLoraProj(base, loop, kind, layer_idx, sub),
-                    )
-                    installed += 1
+                    if sub in gdn_known or sub in qsa_known or sub in moe_known:
+                        installed += 1
+                    else:
+                        parent, leaf = _loop_lora_target(layer, sub)
+                        base = getattr(parent, leaf)
+                        setattr(
+                            parent,
+                            leaf,
+                            _LoopLoraProj(base, loop, kind, layer_idx, sub),
+                        )
+                        installed += 1
+                for sc_kind, sc_p, pfx_root in scopes:
+                    scope_key = (sc_kind, sc_p)
+                    pfx = f"{pfx_root}.{layer_idx}"
+                    if subs & gdn_known and "linear_attn" in layer:
+                        pack = build_gdn_pack(
+                            _pair(f"{pfx}.linear_attn.in_proj_qkv"),
+                            _pair(f"{pfx}.linear_attn.in_proj_z"),
+                            _pair(f"{pfx}.linear_attn.in_proj_b"),
+                            _pair(f"{pfx}.linear_attn.in_proj_a"),
+                            _pair(f"{pfx}.linear_attn.out_proj"),
+                        )
+                        if any(pack[:5]):
+                            gdn_maps.setdefault(layer_idx, {})[scope_key] = pack
+                    if subs & qsa_known and "self_attn" in layer:
+                        pack = build_qsa_pack(
+                            _pair(f"{pfx}.self_attn.q_proj"),
+                            _pair(f"{pfx}.self_attn.k_proj"),
+                            _pair(f"{pfx}.self_attn.v_proj"),
+                            _pair(f"{pfx}.self_attn.o_proj"),
+                        )
+                        if any(pack[:4]):
+                            qsa_maps.setdefault(layer_idx, {})[scope_key] = pack
+                    if subs & moe_known and "mlp" in layer:
+                        pack = build_moe_pack(
+                            _pair(f"{pfx}.mlp.gate.lora_proj"),
+                            _pair(f"{pfx}.mlp.shared_expert.gate_proj"),
+                            _pair(f"{pfx}.mlp.shared_expert.up_proj"),
+                            _pair(f"{pfx}.mlp.shared_expert.down_proj"),
+                        )
+                        if any(pack[:4]):
+                            moe_maps.setdefault(layer_idx, {})[scope_key] = pack
+
+        for layer_idx, pmap in gdn_maps.items():
+            object.__setattr__(
+                self.layers[layer_idx].linear_attn,
+                "_get_loop_lora",
+                (lambda _m=pmap: _m.get(_LOOP_LORA_SCOPE.get())),
+            )
+        for layer_idx, pmap in qsa_maps.items():
+            object.__setattr__(
+                self.layers[layer_idx].self_attn,
+                "_get_loop_lora",
+                (lambda _m=pmap: _m.get(_LOOP_LORA_SCOPE.get())),
+            )
+        for layer_idx, pmap in moe_maps.items():
+            object.__setattr__(
+                self.layers[layer_idx].mlp,
+                "_get_loop_lora",
+                (lambda _m=pmap: _m.get(_LOOP_LORA_SCOPE.get())),
+            )
         if installed:
             logger.info(
-                "Attached %d loop LoRA sites (core passes 1..%d, coda)%s",
+                "Attached %d loop LoRA sites (unwrapped super-kernel mode; core passes 1..%d, coda)%s",
                 installed,
                 loop.num_passes - 1,
                 "; sidecar also carries dflash bridges, which the MLX runtime "
@@ -5599,6 +5898,8 @@ class Qwen4ExpModel(nn.Module):
         ssm_mask_override,
         eager,
         lora_scope=None,
+        defer_write: bool = False,
+        flush_write: bool = True,
     ):
         fa_cache = next(
             (c for layer, c in zip(layers, caches) if not layer.is_linear), None
@@ -5618,6 +5919,7 @@ class Qwen4ExpModel(nn.Module):
         )
         if ssm_mask_override is not None:
             ssm_mask = ssm_mask_override
+        write = None
         for index, (layer, layer_cache) in enumerate(zip(layers, caches)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
             token = _LOOP_LORA_SCOPE.set(lora_scope)
@@ -5630,16 +5932,22 @@ class Qwen4ExpModel(nn.Module):
                     position_ids=position_ids,
                     gdn_sink=None,
                     target_verify=target_verify,
-                    write=None,
-                    defer_write=False,
+                    write=write,
+                    defer_write=defer_write,
                 )
             finally:
                 _LOOP_LORA_SCOPE.reset(token)
+            if defer_write:
+                h, write = h[0], h[1:]
             if eager and (
                 index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
             ):
-                mx.async_eval(h)
-        return h
+                mx.async_eval(h, *(write or ()))
+        if flush_write:
+            if write is not None:
+                h = _hc_write(h, *write)
+            return h
+        return h, write
 
     def _looped_call(
         self,
@@ -5685,6 +5993,7 @@ class Qwen4ExpModel(nn.Module):
             self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         )
         hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
+        defer_write = hc_fused.write_enabled()
         eager = (
             _EAGER_DISPATCH
             and hidden_states.shape[0] * hidden_states.shape[1]
@@ -5703,6 +6012,7 @@ class Qwen4ExpModel(nn.Module):
             False,
             ssm_mask_override,
             eager,
+            defer_write=defer_write,
         )
         anchor = hidden_states
 
@@ -5715,10 +6025,12 @@ class Qwen4ExpModel(nn.Module):
             False,
             ssm_mask_override,
             eager,
+            defer_write=defer_write,
         )
         s0 = m_prev
         for p in range(1, T):
             out = loop.workspace_entry(p, anchor, m_prev)
+            z_all = loop.prepare_pass_mixers(p, m_prev)
             pass_caches = core_caches[p]
             fa_cache = next(
                 (c for l, c in zip(core, pass_caches) if not l.is_linear), None
@@ -5738,10 +6050,16 @@ class Qwen4ExpModel(nn.Module):
             )
             if ssm_mask_override is not None:
                 ssm_mask = ssm_mask_override
+            p_write = None
             for index, (layer, layer_cache) in enumerate(
                 zip(core, pass_caches)
             ):
-                out = loop.mixer(p, cs + index, out, m_prev)
+                lid = cs + index
+                if lid in loop.mixer_layers:
+                    out = loop.apply_prepared_mixer(
+                        p, lid, out, m_prev, z_all, write=p_write
+                    )
+                    p_write = None
                 layer_mask = ssm_mask if layer.is_linear else fa_mask
                 token = _LOOP_LORA_SCOPE.set(("core", p))
                 try:
@@ -5753,21 +6071,25 @@ class Qwen4ExpModel(nn.Module):
                         position_ids=position_ids,
                         gdn_sink=None,
                         target_verify=False,
-                        write=None,
-                        defer_write=False,
+                        write=p_write,
+                        defer_write=defer_write,
                     )
                 finally:
                     _LOOP_LORA_SCOPE.reset(token)
+                if defer_write:
+                    out, p_write = out[0], out[1:]
                 if eager and (
                     index < _EAGER_DISPATCH_WARMUP
                     or index % _EAGER_DISPATCH_EVERY == 0
                 ):
-                    mx.async_eval(out)
+                    mx.async_eval(out, *(p_write or ()))
+            if p_write is not None:
+                out = _hc_write(out, *p_write)
             m_prev = out
 
         ref = s0 if loop.loop_cd_ref == "first" else m_prev
         hidden_states = loop.apply_loop_cd(m_prev, ref)
-        hidden_states = self._run_loop_segment(
+        hidden_states, coda_write = self._run_loop_segment(
             hidden_states,
             coda,
             coda_cache,
@@ -5777,7 +6099,14 @@ class Qwen4ExpModel(nn.Module):
             ssm_mask_override,
             eager,
             lora_scope=("coda", 0),
+            defer_write=defer_write,
+            flush_write=False,
         )
+        mixed = None
+        if coda_write is not None:
+            mixed, hidden_states = self.hyper_connection_mixer(
+                hidden_states, target_verify=False, write=coda_write
+            )
 
         if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
             host_ref = getattr(self, "_omlx_mtp_prime_host", None)
@@ -5798,7 +6127,9 @@ class Qwen4ExpModel(nn.Module):
             # mixer. Ordinary layer captures retain their mixed representation.
             hidden_sink.append(hidden_states)
 
-        return self.hyper_connection_mixer(hidden_states)
+        if mixed is None:
+            mixed = self.hyper_connection_mixer(hidden_states)
+        return mixed
 
     def __call__(
         self,

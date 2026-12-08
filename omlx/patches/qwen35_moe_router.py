@@ -708,6 +708,32 @@ def _ensure_vlm_verify_patch() -> None:
 
     @wraps(original)
     def verify(self, feed_forward, x):
+        get_lora = getattr(feed_forward, "_get_loop_lora", None)
+        lora = get_lora() if get_lora is not None else None
+        if lora is not None and isinstance(feed_forward, Qwen3_5MoeSparseMoeBlock):
+            from mlx_vlm.models.qwen3_5.language import swiglu
+            from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+            from .qwen35_verify_qmm import is_row_exact_armed
+
+            re = is_row_exact_armed() and x.ndim == 3 and (x.shape[0] > 1 or x.shape[1] > 1)
+            raw_gates = lora_add(self._linear(feed_forward.gate, x), lora.gate, x, row_exact=re)
+            gates = mx.softmax(raw_gates, axis=-1, precise=True)
+            if x.ndim == 3 and router_eligible(x, feed_forward.num_experts):
+                indices, scores = fused_router_topk(gates, feed_forward.top_k)
+            else:
+                top_k = feed_forward.top_k
+                indices = mx.stop_gradient(mx.argpartition(gates, kth=-top_k, axis=-1)[..., -top_k:])
+                scores = mx.take_along_axis(gates, indices, axis=-1)
+                scores = scores / scores.sum(axis=-1, keepdims=True)
+            se = feed_forward.shared_expert
+            sg, su = self._linears((se.gate_proj, se.up_proj), x)
+            sg = lora_add(sg, lora.sh_gate, x, row_exact=re)
+            su = lora_add(su, lora.sh_up, x, row_exact=re)
+            sh_act = swiglu(sg, su)
+            shared = lora_add(self._linear(se.down_proj, sh_act), lora.sh_down, sh_act, row_exact=re)
+            shared = mx.sigmoid(self._linear(feed_forward.shared_expert_gate, x)) * shared
+            routed = self._switch_glu(feed_forward.switch_mlp, x, indices)
+            return (routed * scores[..., None]).sum(axis=-2) + shared
         if not (
             isinstance(feed_forward, Qwen3_5MoeSparseMoeBlock)
             and x.ndim == 3
@@ -781,6 +807,38 @@ def apply_qwen35_moe_router_patch() -> bool:
         vlm_orig = vcls.__call__
 
         def vlm_patched_call(self, x):
+            get_lora = getattr(self, "_get_loop_lora", None)
+            lora = get_lora() if get_lora is not None else None
+            if lora is not None:
+                from mlx_vlm.models.qwen3_5.language import swiglu
+                from mlx_vlm.models.qwen4_exp.loop_lora_ops import lora_add
+                from .qwen35_verify_qmm import is_row_exact_armed
+
+                re = is_row_exact_armed() and x.ndim == 3 and (x.shape[0] > 1 or x.shape[1] > 1)
+                raw_gates = lora_add(self["gate"](x), lora.gate, x, row_exact=re)
+                gates = mx.softmax(raw_gates, axis=-1, precise=True)
+                se = self["shared_expert"]
+                sg = lora_add(se.gate_proj(x), lora.sh_gate, x, row_exact=re)
+                su = lora_add(se.up_proj(x), lora.sh_up, x, row_exact=re)
+                sh_act = swiglu(sg, su)
+                shared_y = lora_add(se.down_proj(sh_act), lora.sh_down, sh_act, row_exact=re)
+                if router_eligible(x, self.num_experts):
+                    inds, scores = fused_router_topk(gates, self.top_k)
+                    y = self["switch_mlp"](x, inds)
+                    shared_gate = self["shared_expert_gate"](x)
+                    combined = fused_moe_combine(y, scores, shared_y, shared_gate)
+                    if combined is not None:
+                        return combined
+                    y = (y * scores[..., None]).sum(axis=-2)
+                    return y + mx.sigmoid(shared_gate) * shared_y
+                k = self.top_k
+                inds = mx.stop_gradient(mx.argpartition(gates, kth=-k, axis=-1)[..., -k:])
+                scores = mx.take_along_axis(gates, inds, axis=-1)
+                if self.norm_topk_prob:
+                    scores = scores / scores.sum(axis=-1, keepdims=True)
+                y = self["switch_mlp"](x, inds)
+                y = (y * scores[..., None]).sum(axis=-2)
+                return y + self._shared_expert_scale(x) * shared_y
             if not router_eligible(x, self.num_experts):
                 return vlm_orig(self, x)
             # Children by item: this runs for every MoE layer of every decode step.
@@ -796,6 +854,7 @@ def apply_qwen35_moe_router_patch() -> bool:
             shared_y = mx.sigmoid(shared_gate) * shared_y
             return y + shared_y
 
+        vlm_patched_call._omlx_loop_lora_aware = True
         vcls.__call__ = vlm_patched_call
         vcls._omlx_router_fused = True
 
